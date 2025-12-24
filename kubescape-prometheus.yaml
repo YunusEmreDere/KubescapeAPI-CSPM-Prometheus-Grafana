@@ -1,0 +1,313 @@
+# 1. Namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubescape
+---
+# 2. ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubescape-processor
+  namespace: kubescape
+data:
+  process.py: |
+    #!/usr/bin/env python3
+    import json, os, re
+    import requests
+
+    RESULT_FILE = "/shared-data/results.json"
+    PUSHGATEWAY = "http://prometheus-pushgateway.grafana.svc.cluster.local:9091"
+    JOB_NAME    = "kubescape_cspm"
+
+    def safe_str(s):
+        if s is None:
+            return ""
+        return re.sub(r'\s+', ' ', str(s)).replace('"','').replace('\\','').strip()
+
+    def load_json(path):
+        if not os.path.exists(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def push_metrics(payload: str):
+        url = f"{PUSHGATEWAY}/metrics/job/{JOB_NAME}"
+        r = requests.post(url, data=payload.encode("utf-8"), timeout=20)
+        print(f"Pushgateway status: {r.status_code}")
+        if r.status_code != 200:
+            print(r.text[:500])
+
+    def extract_namespace(rid: str) -> str:
+        if not rid:
+            return "unknown"
+        parts = rid.strip("/").split("/")
+        if len(parts) > 1:
+            return parts[0] if parts[0] else "unknown"
+        return "unknown"
+
+    def extract_user_role_from_resourceID(rid: str):
+        # Örnek pattern: .../User/<USER>/.../Role/<ROLE>/.../RoleBinding/...
+        user = None
+        role = None
+        try:
+            toks = rid.strip("/").split("/")
+            for i, t in enumerate(toks):
+                if t.lower() == "user" and i+1 < len(toks):
+                    user = safe_str(toks[i+1]).lower()
+                if t.lower() == "role" and i+1 < len(toks):
+                    role = safe_str(toks[i+1]).lower()
+            return user, role
+        except Exception:
+            return None, None
+
+    def summarize(data):
+        summary = data.get("summary", {})
+        results = data.get("results", [])
+
+        sev_counts = {"Low":0, "Medium":0, "High":0, "Critical":0, "Unknown":0}
+        misconfig_total = 0
+        ns_counts = {}
+        failed_controls = {"Low":[], "Medium":[], "High":[], "Critical":[], "Unknown":[]}
+        open_ports = []
+
+        
+        failed_admin_accounts = set()
+        passed_admin_accounts = set()
+        failed_admin_detail = []
+
+        user_role_map = {}
+
+        for res in results:
+            rid = safe_str(res.get("resourceID",""))
+            obj = res.get("object", {}) or {}
+            ns = safe_str(
+                obj.get("metadata", {}).get("namespace")
+                or res.get("objectMetadata", {}).get("namespace")
+                or res.get("namespace")
+                or extract_namespace(rid)
+            )
+            obj_name = safe_str(obj.get("metadata", {}).get("name") or obj.get("name") or "")
+            kind = safe_str(obj.get("kind") or res.get("kind",""))
+
+            # Eğer User objesi ise → relatedObjects içinden rolü bul
+            if kind.lower() == "user":
+                uname = safe_str(obj.get("name","")).lower()
+                for rel in obj.get("relatedObjects", []):
+                  rel_kind = safe_str(rel.get("kind","")).lower()
+                  if rel_kind == "rolebinding":
+                      role = safe_str(rel.get("roleRef", {}).get("name","")).lower()
+                      subject_names = [safe_str(s.get("name","")).lower() for s in rel.get("subjects", [])]
+                      if uname and role and (not subject_names or uname in subject_names):
+                          user_role_map.setdefault(uname, set()).add(role)
+                          
+
+            # Eğer RoleBinding/ClusterRoleBinding ise → subjects içinden kullanıcıyı bul
+            if kind.lower() in ("rolebinding","clusterrolebinding"):
+                role = safe_str(obj.get("roleRef", {}).get("name","")).lower()
+                for subj in obj.get("subjects", []):
+                    uname = safe_str(subj.get("name","")).lower()
+                    if uname and role:
+                        user_role_map.setdefault(uname, set()).add(role)
+                        
+
+            # resourceID fallback: User/<u> ... Role/<r>
+            if rid:
+              u_from_rid, r_from_rid = extract_user_role_from_resourceID(rid)
+              if u_from_rid and r_from_rid:
+                  user_role_map.setdefault(u_from_rid, set()).add(r_from_rid)
+                  
+
+            # >>> ServiceAccount objelerini de yakala
+            if kind.lower() == "serviceaccount":
+                uname = safe_str(obj.get("metadata", {}).get("name","")).lower()
+                if uname:
+                    user_role_map.setdefault(uname, set()).add("serviceaccount")
+
+            for ctl in res.get("controls", []):
+                status = safe_str((ctl.get("status") or {}).get("status","")).lower()
+                name_norm = safe_str(ctl.get("name",""))
+                desc_norm = safe_str(ctl.get("description",""))
+                sev = ctl.get("severity","Unknown")
+
+                if status == "failed":
+                    misconfig_total += 1
+                    if sev in sev_counts:
+                        sev_counts[sev] += 1
+                        failed_controls[sev].append({
+                            "id": ctl.get("controlID",""),
+                            "name": name_norm,
+                            "description": desc_norm,
+                            "namespace": ns,
+                            "resource": rid or obj_name
+                        })
+                    else:
+                        sev_counts["Unknown"] += 1
+                        failed_controls["Unknown"].append({
+                            "id": ctl.get("controlID",""),
+                            "name": name_norm,
+                            "description": desc_norm,
+                            "namespace": ns,
+                            "resource": rid or obj_name
+                        })
+                    ns_counts[ns] = ns_counts.get(ns, 0) + 1
+
+                    # Open ports
+                    if safe_str(ctl.get("controlID","")).lower() == "c-0044" or "hostport" in name_norm.lower() \
+                      or re.search(r"(nodeport|open.?port|exposed.?port)", name_norm+desc_norm, flags=re.IGNORECASE):
+                        open_ports.append({
+                            "id": ctl.get("controlID",""),
+                            "name": name_norm,
+                            "description": desc_norm,
+                            "namespace": ns,
+                            "resource": rid or obj_name
+                        })
+
+                    # Admin role kontrolü (subject üzerinden)
+                    subjects = res.get("subjects", []) or ctl.get("subjects", [])
+                    for subj in subjects:
+                      uname = safe_str(subj.get("name","")).lower()
+                      if not uname:
+                        continue
+                      if status == "failed":
+                        failed_admin_accounts.add(uname)
+                      elif status == "passed":
+                        passed_admin_accounts.add(uname)
+
+                    # Admin kontrolü (subject yoksa)
+                    if "cluster-admin" in rid.lower() or "cluster-admin" in name_norm or "administrative roles" in name_norm:
+                      if status == "failed":
+                        failed_admin_accounts.add(rid)
+                      elif status == "passed":
+                        passed_admin_accounts.add(rid)
+
+                    if "admin" in name_norm.lower() or "cluster-admin" in rid.lower() or ctl.get("controlID") == "C-0035":
+                        failed_admin_detail.append({
+                            "id": ctl.get("controlID", ""),
+                            "name": safe_str(ctl.get("name","")),
+                            "description": desc_norm,
+                            "namespace": ns,
+                            "resource": rid or obj_name
+                        })
+
+        cluster_score = summary.get("score") or data.get("summaryDetails", {}).get("complianceScore", 0)
+        resource_risk_score = misconfig_total + sev_counts["High"]*2 + sev_counts["Critical"]*3
+
+        return {
+            "cspm_cluster_risk_score": cluster_score,
+            "cspm_resource_risk_score": resource_risk_score,
+            "cspm_failed_low": sev_counts["Low"],
+            "cspm_failed_medium": sev_counts["Medium"],
+            "cspm_failed_high": sev_counts["High"],
+            "cspm_failed_critical": sev_counts["Critical"],
+            "cspm_failed_unknown": sev_counts["Unknown"],
+            "cspm_misconfigurations_total": misconfig_total,
+            "ns_counts": ns_counts,
+            "failed_controls": failed_controls,
+            "open_ports": open_ports,
+            "cspm_failed_admin_accounts": len(failed_admin_accounts),
+            "failed_admin_detail": failed_admin_detail,
+            "user_role_map": user_role_map
+        }
+
+    def main():
+        data = load_json(RESULT_FILE)
+        if not data:
+            print("ERROR: results.json not found")
+            return
+        current = summarize(data)
+
+        payload_lines = []
+        # Özet metrikler
+        for k,v in current.items():
+            if k in ("ns_counts","failed_controls","open_ports","failed_admin_detail","user_role_map"):
+                continue
+            payload_lines.append(f"{k} {v}\n")
+
+        # Namespace violation metrikleri
+        for ns,count in current["ns_counts"].items():
+            payload_lines.append(f'cspm_namespace_violations{{namespace="{ns}"}} {count}\n')
+
+        # Failed controls detay metrikleri
+        for sev, items in current["failed_controls"].items():
+            for item in items:
+                payload_lines.append(
+                    f'cspm_failed_control_detail{{severity="{sev}",id="{item["id"]}",name="{safe_str(item["name"])}",description="{safe_str(item["description"])}",namespace="{item["namespace"]}",resource="{safe_str(item["resource"])}"}} 1\n'
+                )
+
+        # Open ports detay metrikleri
+        for item in current["open_ports"]:
+            payload_lines.append(
+                f'cspm_open_port_detail{{id="{item["id"]}",name="{safe_str(item["name"])}",description="{safe_str(item["description"])}",namespace="{item["namespace"]}",resource="{safe_str(item["resource"])}"}} 1\n'
+            )
+        
+        # failed_admin_detail metrikleri
+        for item in current.get("failed_admin_detail", []):
+            payload_lines.append(
+                f'cspm_failed_admin_detail{{id="{item["id"]}",name="{safe_str(item["name"])}",description="{safe_str(item["description"])}",namespace="{item["namespace"]}",resource="{item["resource"]}"}} 1\n'
+            )
+        
+        pairs = 0
+        for uname, roles in current["user_role_map"].items():
+            for role in roles:
+                payload_lines.append(f'user_role_binding{{user="{uname}",role="{role}"}} 1\n')
+                pairs += 1
+        print(f"Payload user_role_binding lines: {pairs}")
+
+        payload="".join(payload_lines)
+        print("Payload preview:\n",payload[:800])
+        push_metrics(payload)
+
+    if __name__=="__main__":
+        main()
+
+
+---
+# 3. CronJob
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cspm-scanner
+  namespace: kubescape
+spec:
+  schedule: "*/1 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: kubescape-scanner
+          restartPolicy: OnFailure
+          volumes:
+          - name: shared-data
+            emptyDir: {}
+          - name: script-vol
+            configMap:
+              name: kubescape-processor
+          initContainers:
+          - name: kubescape-scan
+            image: quay.io/kubescape/kubescape-cli:v3.0.47
+            imagePullPolicy: Always
+            args:
+              - scan
+              - framework
+              - nsa,mitre
+              - --format=json
+              - --output=/shared-data/results.json
+            volumeMounts:
+            - name: shared-data
+              mountPath: /shared-data
+          containers:
+          - name: python-processor
+            image: python:3.9-slim-bullseye
+            imagePullPolicy: IfNotPresent
+            command: ["/bin/sh","-c"]
+            args:
+              - |
+                set -e
+                pip install requests -q
+                python3 /scripts/process.py
+            volumeMounts:
+            - name: script-vol
+              mountPath: /scripts
+            - name: shared-data
+              mountPath: /shared-data
