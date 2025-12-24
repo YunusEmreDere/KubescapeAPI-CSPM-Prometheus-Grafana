@@ -191,10 +191,12 @@ data:
                         })
 
         cluster_score = summary.get("score") or data.get("summaryDetails", {}).get("complianceScore", 0)
+        user_count = len(user_role_map)
         resource_risk_score = misconfig_total + sev_counts["High"]*2 + sev_counts["Critical"]*3
 
         return {
             "cspm_cluster_risk_score": cluster_score,
+            "cspm_user_risk_score": user_count * 5,
             "cspm_resource_risk_score": resource_risk_score,
             "cspm_failed_low": sev_counts["Low"],
             "cspm_failed_medium": sev_counts["Medium"],
